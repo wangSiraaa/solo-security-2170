@@ -223,3 +223,75 @@ DB=/tmp/recovery-counter.db
 - `scenarios.py`：五个虚构账号、Dana 双未来快照重放。
 - `tests/test_desk.py`：独立性、同步副本、第三证明销毁、未签收/旧草稿、双分支重放和重启持久化测试。
 - `docs/source-graph.mmd`：生成的 Mermaid 来源图。
+
+---
+
+# 练习空间租约迁移柜台（workspace）
+
+回答标题里的问题：**能，但迁的只是“空间归属”，不是旧手机里的文件。** 旧设备没交回时，登记台可以先凭恢复柜履历冻结交割依据，工位室却必须等设备实际归还、空间有确定清洁记录后才能真正启用；任何路线都不会把旧设备留下的草稿复制到新空间。
+
+纯 Python 标准库 + 第二个 SQLite 文件 `data/workspace.db`。恢复柜 `data/desk.db` 对本模块是**只读**的。
+
+## 角色与术语对照
+
+| 叙述中的说法 | 代码中的对象 |
+|---|---|
+| 恢复柜 | `WorkspaceDesk.recovery_fact()`：只读接管单/修订/审计履历 |
+| 实际签收 | 恢复柜 `orders.state='active'`（已 `order-sign`） |
+| 只领单未签收 | `orders.state='collected'`，给出 `claim_only_slot` |
+| 暂停发生在哪一档 | 恢复柜 `EVIDENCE_REVOKED` 等审计时间戳折算的 `paused_slot` |
+| 生效修订 | `setting_revisions` 中真实提交的序号 |
+| 工作空间登记台 | `issue_handover()` / `decide_clean_spare()`：判转给哪台设备、结束哪些旧会话、冻结交割依据 |
+| 工位室 | `WorkstationRoom` 职责内的清洁记录、容量、使用权：`clean_space()`、`close_access()`、`activate_handover()`、`can_open()` |
+| 独立工作空间 | `spaces` 表一行；旧空间与备用空间用不同 `space_id` 表达物理隔离 |
+| 干净备用空间 | `kind='spare' AND state='clean'`，干净备用不占容量 |
+| 练习租约 | `leases`；交割单 `handovers`；预约 `reservations` |
+| 交割依据 | `handovers.basis_json/basis_hash`，只含归属与履历事实，`content_carried=false` |
+| 旧私有内容/草稿 | `space_files.secret_payload`，复制入口 `carry_drafts()` 永远被拒 |
+
+时间分两档：第 1 档 = 2026-11-26 晚，第 2 档 = 2026-11-27 上午（`workspace_scenarios.slot_of`）。
+
+## 两条服务路线（每笔交割二选一）
+
+1. **复用路线 `route='reuse'`**：旧空间检查清洁后复用同一独立资源，省备用空间，新设备要等。启用前强制：旧设备已归还、空间有真实 `cleaning_records`。
+2. **备用路线 `route='spare'`**：为已合法签收的设备保住从干净备用空间开练的机会；代价是旧空间真正清洁前仍以 `in_use/pending_clean` 占一份容量。
+
+无论哪条路线：交割只换归属，`CONTENT_MIGRATION_FORBIDDEN` 明确拒绝任何草稿/文件迁移。
+
+## 硬性规则与错误码
+
+- 只领单未签收：`ORDER_NOT_SIGNED`，不颁交割依据。
+- 恢复柜单子暂停：`LEASE_PAUSED`（带 `paused_slot`）。
+- 没有真实生效修订：`NO_EFFECTIVE_REVISION`。
+- 旧设备未归还就推进清洁/复用：`DEVICE_NOT_RETURNED`；待清洁不等于干净：`SPARE_NOT_CLEAN` / `OLD_SPACE_NOT_CLEAN` / `NOT_PENDING_CLEAN`。
+- 容量（在用 + 待清洁 ≤ `max_concurrent`）：满员再启用报 `ROOM_AT_CAPACITY`，且不留半截开通。
+- 当班使用许可：`NO_SHIFT_PERMIT` / `PERMIT_REVOKED`。
+- 同一租约换不同设备编号复核：`HANDOVER_DEVICE_MISMATCH`；重试同一交割是幂等的，不会多占空间。
+
+## 30 秒运行
+
+```bash
+./workspace demo            # 重建两个库并跑完甲乙争间、正常交割、全部守卫
+./workspace verify          # 容量账、开放使用权、清洁记录一致性
+./workspace spares          # 当前干净备用空间
+./workspace pending         # 已颁依据但仍待启用的交割单
+./workspace can-open dev-jia-new space-jia-old   # 从独立设备查询能否打开
+./workspace lease lease-jia # 待办单、退出档/启用档、目标空间
+python3 -m unittest discover -s tests -v
+```
+
+## 桌面剧情摘要（`./workspace demo`）
+
+- **甲**已合法签收，旧设备第 2 档才归还并能清洁，接受改约 → 选**复用路线**，第 1 档先颁依据、第 2 档归还清洁后复用同一空间。
+- **乙**预约稍晚、材料齐、只能用备用空间且是最后一个在场档（不能改约）→ 赢得唯一干净备用空间，第 1 档即启用，旧设备使用权同档关闭、旧空间转待清洁。
+- **丙**：有确定清洁记录、工位空闲的正常复用交割，真正开一份新空间。
+- **丁**：新设备只领单未签收 → 拒绝颁依据；恢复签收后若工位室只把空间从干净改成待清洁，同一份交割仍不能假开通。
+- **戊**：恢复柜履历显示单子第 2 档暂停 → `LEASE_PAUSED`。
+- **庚**：新租约 + 两个不同设备编号复核；同单重试幂等，换编号被拒且不多占空间。
+
+## 新增代码地图
+
+- `workspace_desk.py`：恢复柜只读适配、登记台裁决与交割依据、工位室清洁/容量/使用权状态机、CLI。
+- `workspace_scenarios.py`：甲乙争间剧情、丙正常交割、丁/戊/庚守卫与演示入口。
+- `tests/test_workspace.py`：履历查询、争间裁决、假清洁/草稿复制守卫、容量、许可、幂等与重启持久化。
+
